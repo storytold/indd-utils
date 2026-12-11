@@ -617,12 +617,38 @@ impl<'a> Reader<'a> {
             None => None,
         };
         // u32 count, then (unless it is 0) the two lists.
+        // Cloud documents (.inddc) use a different layout: count, then per item:
+        // flag, master_uid, marker(0x2F560002), flag, override_uid, marker
         let overrides = match self.chunk(uid, chunk::PAGE_OVERRIDES)? {
             Some(d) if self.enc().u32_at(&d, 0).is_some_and(|n| n > 0) => {
+                let count = self.enc().u32_at(&d, 0).unwrap();
                 let mut c = self.cursor(&d[4..]);
-                let items = c.u32_list()?;
-                let with = c.u32_list()?;
-                items.into_iter().zip(with).collect()
+                // Peek at the first value after count to detect cloud format
+                // Cloud format has marker 0x2F560002 (794165250) at offset 12 in chunk data
+                // (after count u32 + flag u16 + master_uid u32 = 4+2+4=10, aligned to 12)
+                let is_cloud = c.remaining() >= 16
+                    && self.enc().u32_at(&d, 12).is_some_and(|v| v == 0x2F560002);
+                
+                if is_cloud && count > 0 {
+                    // Cloud format: for each of count items:
+                    // u16 flag, u32 master_uid, u32 marker, u16 flag, u32 override_uid, u32 marker
+                    let mut pairs = Vec::new();
+                    for _ in 0..count {
+                        c.u16()?; // flag
+                        let master = c.u32()?;
+                        c.u32()?; // marker (0x2F560002)
+                        c.u16()?; // flag
+                        let override_uid = c.u32()?;
+                        c.u32()?; // marker (0x2F560002)
+                        pairs.push((master, override_uid));
+                    }
+                    pairs
+                } else {
+                    // Normal format: [master_uids...], [override_uids...]
+                    let items = c.u32_list()?;
+                    let with = c.u32_list()?;
+                    items.into_iter().zip(with).collect()
+                }
             }
             _ => Vec::new(),
         };

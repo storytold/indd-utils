@@ -343,6 +343,15 @@ impl Writer<'_> {
                     .any(|t| t.start <= r.start && r.start < run_end(t))
             })
             .collect();
+        let endnotes: Vec<&crate::model::EndnoteRange> = story
+            .endnote_ranges
+            .iter()
+            .filter(|r| r.paragraph && r.start >= lo && r.start < hi)
+            .filter(|r| {
+                runs.iter()
+                    .any(|t| t.start <= r.start && r.start < run_end(t))
+            })
+            .collect();
         let lifted = if lift {
             lifted_changes(runs, story, &sources)
         } else {
@@ -376,6 +385,7 @@ impl Writer<'_> {
         let cuts: Vec<usize> = sources
             .iter()
             .map(|r| (r.start, r.len))
+            .chain(endnotes.iter().map(|r| (r.start, r.len)))
             .chain(
                 lifted
                     .iter()
@@ -539,27 +549,42 @@ impl Writer<'_> {
             let first = i;
             while i < n && para_of(runs[i]) == para && (i == first || !boundary(runs[i].start)) {
                 let r = runs[i];
-                // Sources and changes that start here, the longest first;
-                // a change before a source of the same extent.
-                let mut starting: Vec<(usize, bool, usize)> = inner
+                // Changes, endnote ranges and sources that start here, the
+                // longest first; at equal extent: change, endnote, source.
+                let mut starting: Vec<(usize, u8, usize)> = inner
                     .iter()
                     .filter(|&&k| story.changes[k].start == r.start)
-                    .map(|&k| (change_end(k), true, k))
+                    .map(|&k| (change_end(k), 0, k))
+                    .chain(
+                        endnotes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| e.start == r.start)
+                            .map(|(j, e)| (e.start + e.len, 1, j)),
+                    )
                     .chain(
                         sources
                             .iter()
                             .enumerate()
                             .filter(|(_, s)| s.start == r.start)
-                            .map(|(j, s)| (s.start + s.len, false, j)),
+                            .map(|(j, s)| (s.start + s.len, 2, j)),
                     )
                     .collect();
-                starting.sort_by_key(|&(end, change, _)| (std::cmp::Reverse(end), !change));
-                for (end, change, k) in starting {
-                    if change {
+                starting.sort_by_key(|&(end, kind, _)| (std::cmp::Reverse(end), kind));
+                for (end, kind, k) in starting {
+                    if kind == 0 {
                         x.start("Change");
                         if let Some(e) = insertion(k) {
                             self.change_attrs(x, e, "InsertedText");
                         }
+                        open.push(end);
+                        continue;
+                    }
+                    if kind == 1 {
+                        let e = endnotes[k];
+                        x.start("EndnoteRange")
+                            .attr("Self", uref(Some(e.uid)))
+                            .attr("SourceEndnote", uref(Some(e.endnote)));
                         open.push(end);
                         continue;
                     }
@@ -724,7 +749,10 @@ impl Writer<'_> {
                 endnote = None;
             }
             if endnote.is_none()
-                && let Some(r) = story.endnote_ranges.iter().find(|r| r.start == pos)
+                && let Some(r) = story
+                    .endnote_ranges
+                    .iter()
+                    .find(|r| r.start == pos && !r.paragraph)
             {
                 // Around the endnote's text, inside the character range
                 // (footnotes.md).
@@ -1444,6 +1472,80 @@ mod tests {
                  <Content>b</Content></CharacterStyleRange><CharacterStyleRange>\
                  <Content>c</Content></CharacterStyleRange></HyperlinkTextSource>\
                  <CharacterStyleRange><Content>d</Content></CharacterStyleRange>\
+                 </ParagraphStyleRange>"
+            ),
+            "{shape}"
+        );
+    }
+
+    #[test]
+    fn writes_paragraph_level_endnote_ranges_around_split_ranges() {
+        use crate::model::{Attrs, EndnoteRange};
+        let run = |start, text: &str, style| TextRun {
+            start,
+            text: text.into(),
+            paragraph_style: None,
+            character_style: style,
+            paragraph_attrs: Attrs::default(),
+            character_attrs: Attrs::default(),
+            paragraph_run: 0,
+        };
+        let story = Story {
+            uid: 9,
+            runs: vec![
+                run(0, "ab", None),
+                run(2, "cd", Some(0x30)),
+                run(4, "ef\r", None),
+            ],
+            anchors: Default::default(),
+            tables: Default::default(),
+            text_variables: Default::default(),
+            sources: Vec::new(),
+            xml_markers: Default::default(),
+            footnotes: Default::default(),
+            notes: Default::default(),
+            deletions: Default::default(),
+            changes: Vec::new(),
+            index_markers: Default::default(),
+            endnotes: Default::default(),
+            is_endnote: true,
+            endnote_ranges: vec![EndnoteRange {
+                start: 1,
+                len: 4,
+                uid: 0x40,
+                endnote: 0x41,
+                paragraph: true,
+            }],
+            text_destinations: Default::default(),
+            xml_element: None,
+            orientation: None,
+            toc_style: None,
+            settings: Default::default(),
+        };
+        let doc = Document::default();
+        let w = Writer::for_test(&doc);
+        let out: String = w.story(&story).lines().map(str::trim).collect();
+        assert!(
+            out.contains(r#"<EndnoteRange Self="u40" SourceEndnote="u41">"#),
+            "{out}"
+        );
+        let shape: String = out
+            .split('<')
+            .skip_while(|t| !t.starts_with("ParagraphStyleRange"))
+            .map(|t| {
+                let (tag, rest) = t.split_once('>').unwrap_or((t, ""));
+                let name = tag.split(' ').next().unwrap_or("");
+                format!("<{name}>{rest}")
+            })
+            .collect();
+        assert!(
+            shape.starts_with(
+                "<ParagraphStyleRange><CharacterStyleRange><Content>a</Content>\
+                 </CharacterStyleRange><EndnoteRange><CharacterStyleRange>\
+                 <Content>b</Content></CharacterStyleRange><CharacterStyleRange>\
+                 <Content>cd</Content></CharacterStyleRange><CharacterStyleRange>\
+                 <Content>e</Content></CharacterStyleRange></EndnoteRange>\
+                 <CharacterStyleRange><Content>f</Content></CharacterStyleRange>\
                  </ParagraphStyleRange>"
             ),
             "{shape}"

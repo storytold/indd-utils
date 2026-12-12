@@ -217,7 +217,9 @@ around the range, both U+FEFF included in `Content`: inside one
 pair), or as a child of the `ParagraphStyleRange` around several (1
 range in a 17.2 file with a DOM 14 IDML). How IDML writes a range across
 paragraphs is not shown. The converter writes ranges within one
-character range and leaves out the wrapper of others, with a warning.
+paragraph style range (inside the character range when in one, or as a
+child of the `ParagraphStyleRange` around several) and leaves out the
+wrapper of others, with a warning.
 
 **Endnote text frame.** A text frame whose story is the endnote story is
 written as `EndnoteTextFrame`, with the attributes and children of a

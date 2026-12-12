@@ -173,6 +173,9 @@ pub struct EndnoteRange {
     pub uid: u32,
     /// The endnote it belongs to (class 0x2805).
     pub endnote: u32,
+    /// Written around character ranges in the paragraph range, instead of
+    /// inside one character range.
+    pub paragraph: bool,
 }
 
 /// Text orientation of a story (IDML `StoryOrientation`).
@@ -667,27 +670,76 @@ impl<'a> Reader<'a> {
             .into_iter()
             .partition(|r| self.class(r.source) == Some(class::ENDNOTE_RANGE));
         let mut sources = rest;
+        let run_end = |t: &TextRun| t.start + t.text.encode_utf16().count();
         let mut endnote_ranges = Vec::new();
         for r in ranges {
+            if r.len == 0 {
+                continue;
+            }
             let endnote = self
                 .chunk(r.source, chunk::RANGE_ENDNOTE)?
                 .and_then(|d| self.enc().u32_at(&d, 0))
                 .and_then(uid_or_none);
-            let inside = runs.iter().any(|t| {
-                r.start >= t.start && r.start + r.len <= t.start + t.text.encode_utf16().count()
-            });
-            match endnote {
-                Some(endnote) if inside && r.len > 0 => endnote_ranges.push(EndnoteRange {
-                    start: r.start,
-                    len: r.len,
-                    uid: r.source,
-                    endnote,
-                }),
-                _ => self.warn(format!(
+            let Some(endnote) = endnote else {
+                self.warn(format!(
+                    "story {uid}: endnote range {} has no endnote; left out",
+                    r.source
+                ));
+                continue;
+            };
+            let end = r.start + r.len;
+            let found = runs
+                .iter()
+                .position(|t| r.start >= t.start && r.start < run_end(t))
+                .and_then(|a| {
+                    let b = runs
+                        .iter()
+                        .position(|t| end > t.start && end <= run_end(t))?;
+                    (a <= b).then(|| &runs[a..=b])
+                });
+            let Some(span) = found else {
+                self.warn(format!(
                     "story {uid}: endnote range {} spans several text ranges; left out",
                     r.source
-                )),
+                ));
+                continue;
+            };
+            let first = &span[0];
+            let one_paragraph = span.windows(2).all(|w| run_end(&w[0]) == w[1].start)
+                && span.iter().all(|t| {
+                    (t.paragraph_style, &t.paragraph_attrs, t.paragraph_run)
+                        == (
+                            first.paragraph_style,
+                            &first.paragraph_attrs,
+                            first.paragraph_run,
+                        )
+                });
+            if !one_paragraph {
+                self.warn(format!(
+                    "story {uid}: endnote range {} spans several paragraph style ranges; left out",
+                    r.source
+                ));
+                continue;
             }
+            let paragraph = span.len() > 1;
+            if paragraph
+                && xml_markers
+                    .range(r.start..end)
+                    .any(|(_, m)| !matches!(m, XmlMarker::Hidden))
+            {
+                self.warn(format!(
+                    "story {uid}: endnote range {} holds an XML marker; left out",
+                    r.source
+                ));
+                continue;
+            }
+            endnote_ranges.push(EndnoteRange {
+                start: r.start,
+                len: r.len,
+                uid: r.source,
+                endnote,
+                paragraph,
+            });
         }
         endnote_ranges.sort_by_key(|r| r.start);
         // IDML writes a text source inside one character range, or as a
